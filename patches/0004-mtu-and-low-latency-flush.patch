@@ -1,0 +1,444 @@
+diff --git a/common/build.gradle b/common/build.gradle
+index 32d4cf4..7079f93 100644
+--- a/common/build.gradle
++++ b/common/build.gradle
+@@ -11,4 +11,12 @@ dependencies {
+ 
+     compileOnly("com.google.code.gson:gson:2.9.0")
+     compileOnly("com.google.guava:guava:31.1-jre")
++
++    testImplementation("io.netty:netty-all:4.1.25.Final")
++    testImplementation("org.junit.jupiter:junit-jupiter:5.7.1")
++    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
++}
++
++test {
++    useJUnitPlatform()
+ }
+diff --git a/common/src/main/java/com/ishland/raknetify/common/Constants.java b/common/src/main/java/com/ishland/raknetify/common/Constants.java
+index f98469e..aa95935 100644
+--- a/common/src/main/java/com/ishland/raknetify/common/Constants.java
++++ b/common/src/main/java/com/ishland/raknetify/common/Constants.java
+@@ -37,7 +37,7 @@ public class Constants {
+     public static final int RAKNET_SYNC_PACKET_ID = 0xFC;
+     public static final int RAKNET_METRICS_SYNC_PACKET_ID = 0xFB;
+     public static final int MAX_QUEUED_SIZE = 256 * 1024 * 1024;
+-    public static final int DEFAULT_MTU = 1400;
++    public static final int DEFAULT_MTU = 1200;
+     public static final int LARGE_MTU = 8192;
+     public static final int MAX_PENDING_FRAME_SETS = 512;
+     public static final int DEFAULT_PENDING_FRAME_SETS = 4;
+diff --git a/common/src/main/java/com/ishland/raknetify/common/connection/RakNetConnectionUtil.java b/common/src/main/java/com/ishland/raknetify/common/connection/RakNetConnectionUtil.java
+index 96f3286..034065c 100644
+--- a/common/src/main/java/com/ishland/raknetify/common/connection/RakNetConnectionUtil.java
++++ b/common/src/main/java/com/ishland/raknetify/common/connection/RakNetConnectionUtil.java
+@@ -26,11 +26,23 @@ package com.ishland.raknetify.common.connection;
+ 
+ import com.ishland.raknetify.common.Constants;
+ import io.netty.channel.Channel;
++import io.netty.channel.ChannelHandler;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInboundHandlerAdapter;
+ import io.netty.channel.ChannelInitializer;
++import io.netty.channel.SimpleChannelInboundHandler;
+ import io.netty.handler.timeout.ReadTimeoutHandler;
++import io.netty.util.concurrent.ScheduledFuture;
+ import network.ycc.raknet.RakNet;
+ import network.ycc.raknet.client.channel.RakNetClientThreadedChannel;
+ import network.ycc.raknet.frame.Frame;
++import network.ycc.raknet.packet.ConnectionRequest1;
++import network.ycc.raknet.packet.ConnectionRequest2;
++import network.ycc.raknet.packet.Ping;
++import network.ycc.raknet.packet.Pong;
++import network.ycc.raknet.pipeline.FlushTickHandler;
++import network.ycc.raknet.pipeline.PingHandler;
++import network.ycc.raknet.pipeline.PongHandler;
+ import network.ycc.raknet.pipeline.ReliabilityHandler;
+ import network.ycc.raknet.server.channel.RakNetApplicationChannel;
+ 
+@@ -103,6 +115,15 @@ public class RakNetConnectionUtil {
+                 simpleMetricsLogger.setMetricsSynchronizationHandler(metricsSynchronizationHandler);
+                 final SynchronizationLayer synchronizationLayer = new SynchronizationLayer(Constants.SYNC_IGNORE_CHANNELS);
+                 reInitChannelForOrdering(channel);
++                if (ch.pipeline().get(FlushTickHandler.NAME) != null) {
++                    ch.pipeline().replace(FlushTickHandler.NAME, FlushTickHandler.NAME, new LowLatencyFlushTickHandler());
++                }
++                if (ch.pipeline().get(PingHandler.NAME) != null) {
++                    ch.pipeline().replace(PingHandler.NAME, PingHandler.NAME, ImmediatePongPingHandler.INSTANCE);
++                }
++                if (ch.pipeline().get(PongHandler.NAME) != null) {
++                    ch.pipeline().replace(PongHandler.NAME, PongHandler.NAME, new SeedClearingPongHandler());
++                }
+                 if (threadedReadHandlerName != null) {
+                     ch.pipeline().addBefore(threadedReadHandlerName, "raknetify-metrics-sync", metricsSynchronizationHandler);
+                     ch.pipeline().addBefore(threadedReadHandlerName, "raknetify-synchronization-layer", synchronizationLayer);
+@@ -147,4 +168,104 @@ public class RakNetConnectionUtil {
+         }
+     }
+ 
++    /** Caps handshake MTU so clients over 1280-MTU VPN/WARP tunnels avoid UDP fragmentation. */
++    public static ChannelHandler newMtuCapHandler(int maxMtu) {
++        return new ChannelInboundHandlerAdapter() {
++            @Override
++            public void channelRead(ChannelHandlerContext ctx, Object msg) {
++                if (msg instanceof ConnectionRequest1 cr1 && cr1.getMtu() > maxMtu) {
++                    cr1.setMtu(maxMtu);
++                } else if (msg instanceof ConnectionRequest2 cr2 && cr2.getMtu() > maxMtu) {
++                    cr2.setMtu(maxMtu);
++                }
++                ctx.fireChannelRead(msg);
++            }
++        };
++    }
++
++    /** Preserves 5 ms batching without waiting up to 50 ms on the idle flush timer. */
++    private static final class LowLatencyFlushTickHandler extends FlushTickHandler {
++        private ScheduledFuture<?> pendingFlush = null;
++        private boolean flushedInCall = false;
++
++        private void cancelPendingFlush() {
++            if (pendingFlush != null) {
++                pendingFlush.cancel(false);
++                pendingFlush = null;
++            }
++        }
++
++        @Override
++        public void handlerRemoved(ChannelHandlerContext ctx) {
++            cancelPendingFlush();
++            super.handlerRemoved(ctx);
++        }
++
++        @Override
++        public void flush(ChannelHandlerContext ctx) {
++            flushedInCall = true;
++            cancelPendingFlush();
++            super.flush(ctx);
++        }
++
++        private void maybeFlushOrSchedule(ChannelHandlerContext ctx) {
++            flushedInCall = false;
++            maybeFlush(ctx.channel());
++            if (!flushedInCall && pendingFlush == null && ctx.channel().isOpen()) {
++                final long delayNanos = Math.max(1L, TICK_RESOLUTION - tickAccum);
++                pendingFlush = ctx.channel().eventLoop().schedule(() -> {
++                    pendingFlush = null;
++                    if (!ctx.channel().isOpen()) return;
++                    flushedInCall = false;
++                    maybeFlush(ctx.channel());
++                    if (!flushedInCall) {
++                        ctx.channel().flush();
++                    }
++                }, delayNanos, TimeUnit.NANOSECONDS);
++            }
++        }
++
++        @Override
++        public void channelReadComplete(ChannelHandlerContext ctx) {
++            ctx.fireChannelReadComplete();
++            maybeFlushOrSchedule(ctx);
++        }
++
++        @Override
++        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
++            if (evt == FLUSH_CHECK_SIGNAL) {
++                maybeFlushOrSchedule(ctx);
++            } else {
++                ctx.fireUserEventTriggered(evt);
++            }
++        }
++    }
++
++    @ChannelHandler.Sharable
++    private static final class ImmediatePongPingHandler extends SimpleChannelInboundHandler<Ping> {
++        private static final ImmediatePongPingHandler INSTANCE = new ImmediatePongPingHandler();
++
++        @Override
++        protected void channelRead0(ChannelHandlerContext ctx, Ping ping) {
++            ctx.writeAndFlush(new Pong(ping.getTimestamp(), ping.getReliability()));
++        }
++    }
++
++    private static final class SeedClearingPongHandler extends SimpleChannelInboundHandler<Pong> {
++        private boolean seenSample = false;
++
++        @Override
++        protected void channelRead0(ChannelHandlerContext ctx, Pong pong) {
++            if (!pong.getReliability().isReliable) {
++                final RakNet.Config config = RakNet.config(ctx);
++                if (!seenSample) {
++                    seenSample = true;
++                    config.setRTTNanos(pong.getRTT());
++                } else {
++                    config.updateRTTNanos(pong.getRTT());
++                }
++            }
++        }
++    }
++
+ }
+diff --git a/common/src/test/java/com/ishland/raknetify/common/connection/RakNetLatencyAndMtuTest.java b/common/src/test/java/com/ishland/raknetify/common/connection/RakNetLatencyAndMtuTest.java
+new file mode 100644
+index 0000000..2eb2271
+--- /dev/null
++++ b/common/src/test/java/com/ishland/raknetify/common/connection/RakNetLatencyAndMtuTest.java
+@@ -0,0 +1,199 @@
++/*
++ * This file is a part of the Raknetify project, licensed under MIT.
++ *
++ * Copyright (c) 2022-2025 ishland
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package com.ishland.raknetify.common.connection;
++
++import com.ishland.raknetify.common.Constants;
++import io.netty.bootstrap.Bootstrap;
++import io.netty.bootstrap.ServerBootstrap;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.Channel;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInitializer;
++import io.netty.channel.EventLoopGroup;
++import io.netty.channel.FixedRecvByteBufAllocator;
++import io.netty.channel.SimpleChannelInboundHandler;
++import io.netty.channel.nio.NioEventLoopGroup;
++import io.netty.channel.socket.nio.NioDatagramChannel;
++import network.ycc.raknet.RakNet;
++import network.ycc.raknet.client.channel.RakNetClientThreadedChannel;
++import network.ycc.raknet.server.channel.RakNetChildChannel;
++import network.ycc.raknet.server.channel.RakNetServerChannel;
++import network.ycc.raknet.server.pipeline.ConnectionInitializer;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.Test;
++
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.Consumer;
++
++public class RakNetLatencyAndMtuTest {
++
++    @Test
++    public void legacyClientMtuIsCappedAndLoopbackLatencyAvoidsStalls() throws Exception {
++        Assertions.assertEquals(1200, Constants.DEFAULT_MTU);
++
++        EventLoopGroup boss = new NioEventLoopGroup(1);
++        EventLoopGroup worker = new NioEventLoopGroup(2);
++        EventLoopGroup clientGroup = new NioEventLoopGroup(2);
++        try {
++            int port;
++            try (DatagramSocket ds = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
++                port = ds.getLocalPort();
++            }
++            InetSocketAddress addr = new InetSocketAddress("127.0.0.1", port);
++            CompletableFuture<Channel> serverReady = new CompletableFuture<>();
++            AtomicReference<CompletableFuture<Long>> echoFuture = new AtomicReference<>();
++
++            Channel serverChannel = new ServerBootstrap()
++                    .channelFactory(() -> new RakNetServerChannel(() -> {
++                        NioDatagramChannel ch = new NioDatagramChannel();
++                        ch.config().setRecvByteBufAllocator(new FixedRecvByteBufAllocator(Constants.LARGE_MTU + 512).maxMessagesPerRead(128));
++                        return ch;
++                    }) {
++                        @Override
++                        protected RakNetChildChannel newChild(InetSocketAddress remoteAddress, InetSocketAddress localAddress, Consumer<Channel> registerChannel) {
++                            RakNetChildChannel child = super.newChild(remoteAddress, localAddress, registerChannel);
++                            child.pipeline().addLast(new ChannelInitializer<>() {
++                                @Override
++                                protected void initChannel(Channel ch) {
++                                    if (ch.pipeline().get(ConnectionInitializer.NAME) != null) {
++                                        ch.pipeline().addBefore(
++                                                ConnectionInitializer.NAME,
++                                                "raknetify-mtu-clamp",
++                                                RakNetConnectionUtil.newMtuCapHandler(Constants.DEFAULT_MTU));
++                                    }
++                                }
++                            });
++                            return child;
++                        }
++                    })
++                    .group(boss, worker)
++                    .option(RakNet.SERVER_ID, 12345L)
++                    .handler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                        }
++                    })
++                    .childHandler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                            RakNetConnectionUtil.initChannel(ch);
++                            ch.pipeline().addAfter(
++                                    MultiChannelingStreamingCompression.NAME,
++                                    RakNetSimpleMultiChannelCodec.NAME,
++                                    new RakNetSimpleMultiChannelCodec(Constants.RAKNET_GAME_PACKET_ID));
++                            ch.pipeline().addLast(new SimpleChannelInboundHandler<ByteBuf>() {
++                                @Override
++                                public void channelActive(ChannelHandlerContext ctx) {
++                                    serverReady.complete(ctx.channel());
++                                    ctx.fireChannelActive();
++                                }
++
++                                @Override
++                                protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
++                                    ctx.writeAndFlush(Unpooled.copiedBuffer(msg));
++                                }
++                            });
++                        }
++                    })
++                    .bind(addr).sync().channel();
++
++            // Simulate a legacy client starting at 1400 MTU; server cap must clamp it to <= 1200.
++            Channel clientChannel = new Bootstrap()
++                    .group(clientGroup)
++                    .channelFactory(() -> {
++                        RakNetClientThreadedChannel ch = new RakNetClientThreadedChannel(() -> {
++                            NioDatagramChannel dch = new NioDatagramChannel();
++                            dch.config().setRecvByteBufAllocator(new FixedRecvByteBufAllocator(Constants.LARGE_MTU + 512).maxMessagesPerRead(128));
++                            return dch;
++                        });
++                        RakNet.config(ch).setMTU(1400);
++                        return ch;
++                    })
++                    .option(RakNet.CLIENT_ID, 6789L)
++                    .handler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                            RakNetConnectionUtil.initChannel(ch);
++                            ch.pipeline().addAfter(
++                                    MultiChannelingStreamingCompression.NAME,
++                                    RakNetSimpleMultiChannelCodec.NAME,
++                                    new RakNetSimpleMultiChannelCodec(Constants.RAKNET_GAME_PACKET_ID));
++                            ch.pipeline().addLast(new SimpleChannelInboundHandler<ByteBuf>() {
++                                @Override
++                                protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
++                                    if (msg.readableBytes() >= 8) {
++                                        long sent = msg.readLong();
++                                        if (sent == 0L) return;
++                                        CompletableFuture<Long> f = echoFuture.get();
++                                        if (f != null) f.complete(System.nanoTime() - sent);
++                                    }
++                                }
++                            });
++                        }
++                    })
++                    .connect(addr).sync().channel();
++
++            Channel srv = serverReady.get(5, TimeUnit.SECONDS);
++            Thread.sleep(350);
++
++            int negotiatedMtu = ((RakNet.Config) srv.config()).getMTU();
++            double earlyRttMs = ((RakNet.Config) srv.config()).getRTTNanos() / 1e6;
++            Assertions.assertTrue(negotiatedMtu <= Constants.DEFAULT_MTU, "negotiated MTU " + negotiatedMtu + " exceeded cap");
++            Assertions.assertTrue(earlyRttMs < 20.0, "early RTT " + earlyRttMs + "ms still distorted by 100ms seed or flush stall");
++
++            List<Double> echoMs = new ArrayList<>();
++            for (int i = 0; i < 12; i++) {
++                clientChannel.writeAndFlush(Unpooled.buffer(8).writeLong(0L));
++                Thread.sleep(1);
++                CompletableFuture<Long> f = new CompletableFuture<>();
++                echoFuture.set(f);
++                long t0 = System.nanoTime();
++                clientChannel.writeAndFlush(Unpooled.buffer(8).writeLong(t0));
++                echoMs.add(f.get(3, TimeUnit.SECONDS) / 1e6);
++                Thread.sleep(60);
++            }
++            echoMs.sort(Double::compareTo);
++            double medEchoMs = echoMs.get(echoMs.size() / 2);
++            double steadyRttMs = ((RakNet.Config) srv.config()).getRTTNanos() / 1e6;
++            Assertions.assertTrue(steadyRttMs < 10.0, "steady RTT " + steadyRttMs + "ms too high on loopback");
++            Assertions.assertTrue(medEchoMs < 20.0, "median echo " + medEchoMs + "ms hit 50ms flush stall: " + echoMs);
++
++            clientChannel.close().sync();
++            serverChannel.close().sync();
++        } finally {
++            boss.shutdownGracefully().sync();
++            worker.shutdownGracefully().sync();
++            clientGroup.shutdownGracefully().sync();
++        }
++    }
++}
+diff --git a/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityPingUpdater.java b/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityPingUpdater.java
+index e8ae261..a8126ae 100644
+--- a/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityPingUpdater.java
++++ b/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityPingUpdater.java
+@@ -59,7 +59,7 @@ public class RakNetVelocityPingUpdater extends ChannelDuplexHandler {
+             updateTask = ctx.channel().eventLoop().scheduleAtFixedRate(
+                     () -> {
+                         try {
+-                            PLAYER_SET_PING.invoke(player, ((config.getRTTNanos() + config.getRTTStdDevNanos()) / 1_000_000));
++                            PLAYER_SET_PING.invoke(player, config.getRTTNanos() / 1_000_000);
+                         } catch (IllegalAccessException | InvocationTargetException e) {
+                             throw new RuntimeException(e);
+                         }
+diff --git a/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java b/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
+index bf5e43d..c999d27 100644
+--- a/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
++++ b/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
+@@ -42,13 +42,16 @@ import io.netty.channel.FixedRecvByteBufAllocator;
+ import io.netty.channel.socket.DatagramChannel;
+ import it.unimi.dsi.fastutil.objects.ObjectIterator;
+ import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
++import network.ycc.raknet.server.channel.RakNetChildChannel;
+ import network.ycc.raknet.server.channel.RakNetServerChannel;
++import network.ycc.raknet.server.pipeline.ConnectionInitializer;
+ 
+ import java.io.IOException;
+ import java.lang.reflect.Method;
+ import java.net.InetAddress;
+ import java.net.InetSocketAddress;
+ import java.net.NetworkInterface;
++import java.util.function.Consumer;
+ import java.util.concurrent.TimeUnit;
+ 
+ import static com.ishland.raknetify.common.util.ReflectionUtil.accessible;
+@@ -172,7 +175,24 @@ public class VelocityRaknetifyServer {
+                             channel.config().setOption(ChannelOption.IP_TOS, RakNetConnectionUtil.DEFAULT_IP_TOS);
+                             channel.config().setRecvByteBufAllocator(new FixedRecvByteBufAllocator(Constants.LARGE_MTU + 512).maxMessagesPerRead(128));
+                             return channel;
+-                        }))
++                        }) {
++                            @Override
++                            protected RakNetChildChannel newChild(InetSocketAddress remoteAddress, InetSocketAddress localAddress, Consumer<Channel> registerChannel) {
++                                final RakNetChildChannel child = super.newChild(remoteAddress, localAddress, registerChannel);
++                                child.pipeline().addLast(new ChannelInitializer<>() {
++                                    @Override
++                                    protected void initChannel(Channel ch) {
++                                        if (ch.pipeline().get(ConnectionInitializer.NAME) != null) {
++                                            ch.pipeline().addBefore(
++                                                    ConnectionInitializer.NAME,
++                                                    "raknetify-mtu-clamp",
++                                                    RakNetConnectionUtil.newMtuCapHandler(Constants.DEFAULT_MTU));
++                                        }
++                                    }
++                                });
++                                return child;
++                            }
++                        })
+                         .group(bossGroup, workerGroup)
+                         .childHandler(new ChannelInitializer<>() {
+                             @Override

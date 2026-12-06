@@ -22,6 +22,13 @@ Patched build of [Raknetify](https://github.com/RelativityMC/raknetify)
   RakNet UDP port `raknetify.velocity.workshopPort`, bound like the override
   port (Blockfield routes the Workshop profile by inbound port); unset
   disables it.
+- Latency & MTU patch: `patches/0004-mtu-and-low-latency-flush.patch` — lowers
+  `DEFAULT_MTU` to 1200 and caps server-side handshake MTU to 1200 (avoids UDP
+  fragmentation over 1280-MTU VPN/WARP tunnels), schedules a one-shot 5 ms
+  deferred flush on writes and reads (avoids up to 50 ms idle-timer stalls),
+  flushes RakNet `Pong` replies immediately, clears the fake 100 ms initial RTT
+  seed on the first `Pong`, and reports raw RTT (without `+ StdDev`) in
+  `RakNetVelocityPingUpdater`.
 - Applied by CI at build time; the checked-in source tree is pristine
   upstream. CI builds `:common:build :fabric:build :velocity:build`
   (bungee skipped: dead snapshot host, jar unshipped).
