@@ -1,0 +1,181 @@
+diff --git a/common/src/main/java/com/ishland/raknetify/common/connection/UnconnectedPingHandler.java b/common/src/main/java/com/ishland/raknetify/common/connection/UnconnectedPingHandler.java
+new file mode 100644
+index 0000000..2dcb5ae
+--- /dev/null
++++ b/common/src/main/java/com/ishland/raknetify/common/connection/UnconnectedPingHandler.java
+@@ -0,0 +1,56 @@
++package com.ishland.raknetify.common.connection;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.channel.ChannelFutureListener;
++import io.netty.channel.ChannelHandler;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.SimpleChannelInboundHandler;
++import io.netty.channel.socket.DatagramPacket;
++import io.netty.util.ReferenceCountUtil;
++import network.ycc.raknet.RakNet;
++import network.ycc.raknet.config.DefaultCodec;
++import network.ycc.raknet.packet.UnconnectedPong;
++
++/** Answers RakNet UnconnectedPing (0x01/0x02) probes with UnconnectedPong (0x1c). */
++@ChannelHandler.Sharable
++public final class UnconnectedPingHandler extends SimpleChannelInboundHandler<DatagramPacket> {
++    public static final UnconnectedPingHandler INSTANCE = new UnconnectedPingHandler();
++    private static final int UNCONNECTED_PING_OPEN_CONNECTIONS = 0x02;
++    private static final int MIN_PING_BYTES = 1 + Long.BYTES + 16 + Long.BYTES;
++
++    private UnconnectedPingHandler() {}
++
++    @Override
++    public boolean acceptInboundMessage(Object msg) {
++        if (!(msg instanceof DatagramPacket dp)) return false;
++        final ByteBuf content = dp.content();
++        if (content.readableBytes() < MIN_PING_BYTES) return false;
++        final int id = content.getUnsignedByte(content.readerIndex());
++        return id == DefaultCodec.UNCONNECTED_PING || id == UNCONNECTED_PING_OPEN_CONNECTIONS;
++    }
++
++    @Override
++    protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
++        final RakNet.Config config = RakNet.config(ctx);
++        if (config == null) return;
++        final ByteBuf content = msg.content();
++        content.readUnsignedByte();
++        final long clientTime = content.readLong();
++        try {
++            config.getMagic().read(content);
++        } catch (RuntimeException ignored) {
++            return;
++        }
++        final UnconnectedPong pong = new UnconnectedPong(
++                clientTime, config.getServerId(), config.getMagic(), "");
++        final ByteBuf buf = ctx.alloc().ioBuffer(pong.sizeHint());
++        try {
++            config.getCodec().encode(pong, buf);
++            ctx.writeAndFlush(new DatagramPacket(buf.retain(), msg.sender()))
++                    .addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
++        } finally {
++            ReferenceCountUtil.safeRelease(pong);
++            buf.release();
++        }
++    }
++}
+diff --git a/common/src/test/java/com/ishland/raknetify/common/connection/RakNetUnconnectedPingTest.java b/common/src/test/java/com/ishland/raknetify/common/connection/RakNetUnconnectedPingTest.java
+new file mode 100644
+index 0000000..8591c50
+--- /dev/null
++++ b/common/src/test/java/com/ishland/raknetify/common/connection/RakNetUnconnectedPingTest.java
+@@ -0,0 +1,93 @@
++package com.ishland.raknetify.common.connection;
++
++import io.netty.bootstrap.ServerBootstrap;
++import io.netty.channel.Channel;
++import io.netty.channel.ChannelInitializer;
++import io.netty.channel.nio.NioEventLoopGroup;
++import io.netty.channel.socket.nio.NioDatagramChannel;
++import network.ycc.raknet.server.channel.RakNetServerChannel;
++import org.junit.jupiter.api.Test;
++
++import java.net.DatagramPacket;
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.SocketTimeoutException;
++import java.nio.ByteBuffer;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class RakNetUnconnectedPingTest {
++
++    private static final byte[] RAKNET_MAGIC = new byte[] {
++            0x00, (byte) 0xff, (byte) 0xff, 0x00,
++            (byte) 0xfe, (byte) 0xfe, (byte) 0xfe, (byte) 0xfe,
++            (byte) 0xfd, (byte) 0xfd, (byte) 0xfd, (byte) 0xfd,
++            0x12, 0x34, 0x56, 0x78
++    };
++
++    private static byte[] buildPing(byte id, long pingTime, byte[] magic, long clientGuid) {
++        ByteBuffer buf = ByteBuffer.allocate(33);
++        buf.put(id);
++        buf.putLong(pingTime);
++        buf.put(magic);
++        buf.putLong(clientGuid);
++        return buf.array();
++    }
++
++    @Test
++    void repliesWithUnconnectedPongAndRejectsBadMagic() throws Exception {
++        NioEventLoopGroup boss = new NioEventLoopGroup(1);
++        NioEventLoopGroup worker = new NioEventLoopGroup(1);
++        Channel server = null;
++        try (DatagramSocket client = new DatagramSocket()) {
++            server = new ServerBootstrap()
++                    .channelFactory(() -> new RakNetServerChannel(NioDatagramChannel::new))
++                    .group(boss, worker)
++                    .handler(UnconnectedPingHandler.INSTANCE)
++                    .childHandler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {}
++                    })
++                    .localAddress(InetAddress.getLoopbackAddress(), 0)
++                    .bind()
++                    .syncUninterruptibly()
++                    .channel();
++
++            InetSocketAddress target = (InetSocketAddress) server.localAddress();
++            client.setSoTimeout(1000);
++
++            long pingId = 0x1122334455667788L;
++            byte[] ping = buildPing((byte) 0x01, pingId, RAKNET_MAGIC, 0x0102030405060708L);
++            client.send(new DatagramPacket(ping, ping.length, target));
++
++            byte[] rx = new byte[256];
++            DatagramPacket reply = new DatagramPacket(rx, rx.length);
++            client.receive(reply);
++
++            assertTrue(reply.getLength() >= 33, "pong must be at least 33 bytes");
++            ByteBuffer resp = ByteBuffer.wrap(rx, 0, reply.getLength());
++            assertEquals(0x1c, resp.get() & 0xff);
++            assertEquals(pingId, resp.getLong());
++            resp.getLong(); // serverId
++            byte[] gotMagic = new byte[16];
++            resp.get(gotMagic);
++            assertArrayEquals(RAKNET_MAGIC, gotMagic);
++
++            // Corrupt magic must be ignored (no reflection/amplification).
++            byte[] badMagic = RAKNET_MAGIC.clone();
++            badMagic[0] ^= 0x55;
++            byte[] badPing = buildPing((byte) 0x01, pingId, badMagic, 1L);
++            client.setSoTimeout(200);
++            client.send(new DatagramPacket(badPing, badPing.length, target));
++            assertThrows(SocketTimeoutException.class, () -> client.receive(new DatagramPacket(rx, rx.length)));
++        } finally {
++            if (server != null) server.close().syncUninterruptibly();
++            boss.shutdownGracefully().syncUninterruptibly();
++            worker.shutdownGracefully().syncUninterruptibly();
++        }
++    }
++}
+diff --git a/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java b/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
+index 9817ff5..b6056ea 100644
+--- a/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
++++ b/velocity/src/main/java/com/ishland/raknetify/velocity/init/VelocityRaknetifyServer.java
+@@ -23,6 +23,7 @@ package com.ishland.raknetify.velocity.init;
+ import com.google.common.base.Preconditions;
+ import com.ishland.raknetify.common.Constants;
+ import com.ishland.raknetify.common.connection.RakNetConnectionUtil;
++import com.ishland.raknetify.common.connection.UnconnectedPingHandler;
+ import com.ishland.raknetify.common.util.NetworkInterfaceListener;
+ import com.ishland.raknetify.velocity.RaknetifyVelocityPlugin;
+ import com.ishland.raknetify.velocity.connection.RakNetVelocityConnectionUtil;
+@@ -159,6 +160,7 @@ public class VelocityRaknetifyServer {
+                                 RakNetVelocityConnectionUtil.postInitChannel(channel, false);
+                             }
+                         })
++                        .handler(UnconnectedPingHandler.INSTANCE)
+                         .localAddress(actualAddress)
+                         .bind()
+                         .syncUninterruptibly();

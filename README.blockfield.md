@@ -29,6 +29,10 @@ Patched build of [Raknetify](https://github.com/RelativityMC/raknetify)
   flushes RakNet `Pong` replies immediately, clears the fake 100 ms initial RTT
   seed on the first `Pong`, and reports raw RTT (without `+ StdDev`) in
   `RakNetVelocityPingUpdater`.
+- Unconnected ping patch: `patches/0005-unconnected-ping-pong.patch` — answers
+  RakNet `UnconnectedPing` (`0x01`/`0x02`) probes on Velocity listeners with
+  `UnconnectedPong` (`0x1c`) after validating RakNet magic, so pre-launch
+  reachability probes (Blockfield-Launcher TCP fallback) see live RakNet ports.
 - Applied by CI at build time; the checked-in source tree is pristine
   upstream. CI builds `:common:build :fabric:build :velocity:build`
   (bungee skipped: dead snapshot host, jar unshipped).
