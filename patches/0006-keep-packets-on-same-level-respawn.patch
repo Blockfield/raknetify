@@ -1,0 +1,312 @@
+diff --git a/common/src/main/java/com/ishland/raknetify/common/connection/RakNetSimpleMultiChannelCodec.java b/common/src/main/java/com/ishland/raknetify/common/connection/RakNetSimpleMultiChannelCodec.java
+index d7c6d53..ab4b6d2 100644
+--- a/common/src/main/java/com/ishland/raknetify/common/connection/RakNetSimpleMultiChannelCodec.java
++++ b/common/src/main/java/com/ishland/raknetify/common/connection/RakNetSimpleMultiChannelCodec.java
+@@ -126,13 +126,14 @@ public class RakNetSimpleMultiChannelCodec extends ChannelDuplexHandler {
+             }
+             return;
+         }
+-        if (msg == SynchronizationLayer.SYNC_REQUEST_OBJECT) {
++        if (msg == SynchronizationLayer.SYNC_REQUEST_OBJECT || msg == SynchronizationLayer.DRAIN_REQUEST_OBJECT) {
+             if (this.isMultichannelEnabled) {
+                 if (Constants.DEBUG) System.out.println("Raknetify: [MultiChannellingDataCodec] Stopped multichannel");
+                 this.isMultichannelEnabled = false;
+                 super.write(ctx, msg, promise);
++            } else {
++                promise.setSuccess();
+             }
+-            promise.setSuccess();
+             return; // discard sync request when multichannel is not active
+         }
+ 
+diff --git a/common/src/main/java/com/ishland/raknetify/common/connection/SynchronizationLayer.java b/common/src/main/java/com/ishland/raknetify/common/connection/SynchronizationLayer.java
+index df6064d..565e1e7 100644
+--- a/common/src/main/java/com/ishland/raknetify/common/connection/SynchronizationLayer.java
++++ b/common/src/main/java/com/ishland/raknetify/common/connection/SynchronizationLayer.java
+@@ -53,6 +53,7 @@ import java.lang.reflect.Method;
+ import java.util.ArrayList;
+ import java.util.Iterator;
+ import java.util.PriorityQueue;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import static com.ishland.raknetify.common.util.ReflectionUtil.accessible;
+ 
+@@ -70,6 +71,12 @@ public class SynchronizationLayer extends ChannelDuplexHandler {
+ 
+     public static final Object SYNC_REQUEST_OBJECT = new Object();
+ 
++    /**
++     * Holds later writes until every reliable frame already written is acknowledged.
++     * Unlike {@link #SYNC_REQUEST_OBJECT} it orders packets across channels without dropping any.
++     */
++    public static final Object DRAIN_REQUEST_OBJECT = new Object();
++
+     static final Class<?> CLASS_QUEUE;
+     static final Class<?> CLASS_FRAME_JOINER_BUILDER;
+     static final Field FIELD_QUEUE_LAST_ORDER_INDEX;
+@@ -246,6 +253,11 @@ public class SynchronizationLayer extends ChannelDuplexHandler {
+             promise.setSuccess();
+             return;
+         }
++        if (msg == DRAIN_REQUEST_OBJECT) {
++            promise.setSuccess();
++            if (!isWaitingForResponse) waitForDelivery(ctx);
++            return;
++        }
+         if (isWaitingForResponse) {
+             this.queue.add(Pair.create(promise, msg));
+             return;
+@@ -253,6 +265,32 @@ public class SynchronizationLayer extends ChannelDuplexHandler {
+         super.write(ctx, msg, promise);
+     }
+ 
++    private void waitForDelivery(ChannelHandlerContext ctx) {
++        final ArrayList<ChannelPromise> deliveries = new ArrayList<>();
++        this.reliabilityHandlerFrameQueue.forEach(frame -> collectDelivery(ctx, frame, deliveries));
++        for (FrameSet frameSet : this.reliabilityHandlerPendingFrameSets.values()) {
++            frameSet.createFrames(frame -> {
++                collectDelivery(ctx, frame, deliveries);
++                frame.release();
++            });
++        }
++        if (deliveries.isEmpty()) return;
++
++        this.isWaitingForResponse = true;
++        final AtomicInteger undelivered = new AtomicInteger(deliveries.size());
++        for (ChannelPromise delivery : deliveries) {
++            delivery.addListener(future -> {
++                if (undelivered.decrementAndGet() == 0) flushQueue(ctx);
++            });
++        }
++    }
++
++    private static void collectDelivery(ChannelHandlerContext ctx, Frame frame, ArrayList<ChannelPromise> deliveries) {
++        if (!frame.getReliability().isReliable) return;
++        if (frame.getPromise() == null || frame.getPromise().isVoid()) frame.setPromise(ctx.newPromise());
++        deliveries.add(frame.getPromise());
++    }
++
+     private void dropSenderPackets() {
+         int droppedFrames = 0;
+ 
+diff --git a/common/src/test/java/com/ishland/raknetify/common/connection/SynchronizationLayerDrainTest.java b/common/src/test/java/com/ishland/raknetify/common/connection/SynchronizationLayerDrainTest.java
+new file mode 100644
+index 0000000..87e87b4
+--- /dev/null
++++ b/common/src/test/java/com/ishland/raknetify/common/connection/SynchronizationLayerDrainTest.java
+@@ -0,0 +1,154 @@
++/*
++ * This file is a part of the Raknetify project, licensed under MIT.
++ *
++ * Copyright (c) 2022-2025 ishland
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package com.ishland.raknetify.common.connection;
++
++import com.ishland.raknetify.common.Constants;
++import io.netty.bootstrap.Bootstrap;
++import io.netty.bootstrap.ServerBootstrap;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.Channel;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInitializer;
++import io.netty.channel.EventLoopGroup;
++import io.netty.channel.SimpleChannelInboundHandler;
++import io.netty.channel.nio.NioEventLoopGroup;
++import io.netty.channel.socket.nio.NioDatagramChannel;
++import network.ycc.raknet.RakNet;
++import network.ycc.raknet.client.channel.RakNetClientThreadedChannel;
++import network.ycc.raknet.server.channel.RakNetServerChannel;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.Test;
++
++import java.net.DatagramSocket;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.TimeUnit;
++
++public class SynchronizationLayerDrainTest {
++
++    private static final int BACKLOG = 400;
++    private static final int LARGE_PACKET_BYTES = 3000;
++
++    @Test
++    public void everyPacketWrittenBeforeTheDrainArrivesBeforeTheNextOne() throws Exception {
++        EventLoopGroup group = new NioEventLoopGroup(4);
++        CompletableFuture<Channel> serverReady = new CompletableFuture<>();
++        CompletableFuture<List<Integer>> receivedBeforeMarker = new CompletableFuture<>();
++        try {
++            InetSocketAddress address = freeAddress();
++            Channel server = new ServerBootstrap()
++                    .channelFactory(() -> new RakNetServerChannel(NioDatagramChannel::new))
++                    .group(group, group)
++                    .option(RakNet.SERVER_ID, 1L)
++                    .handler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                        }
++                    })
++                    .childHandler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                            addCodec(ch);
++                            ch.pipeline().addLast(new SimpleChannelInboundHandler<ByteBuf>() {
++                                @Override
++                                public void channelActive(ChannelHandlerContext ctx) {
++                                    serverReady.complete(ctx.channel());
++                                    ctx.fireChannelActive();
++                                }
++
++                                @Override
++                                protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
++                                }
++                            });
++                        }
++                    })
++                    .bind(address).sync().channel();
++            Channel client = new Bootstrap()
++                    .group(group)
++                    .channelFactory(() -> new RakNetClientThreadedChannel(NioDatagramChannel::new))
++                    .option(RakNet.CLIENT_ID, 2L)
++                    .handler(new ChannelInitializer<>() {
++                        @Override
++                        protected void initChannel(Channel ch) {
++                            addCodec(ch);
++                            ch.pipeline().addLast(new SimpleChannelInboundHandler<ByteBuf>() {
++                                private final List<Integer> received = new ArrayList<>();
++
++                                @Override
++                                protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
++                                    int id = msg.readInt();
++                                    if (id == BACKLOG) receivedBeforeMarker.complete(received);
++                                    else received.add(id);
++                                }
++                            });
++                        }
++                    })
++                    .connect(address).sync().channel();
++
++            Channel connection = serverReady.get(5, TimeUnit.SECONDS);
++            connection.writeAndFlush(RakNetSimpleMultiChannelCodec.SIGNAL_START_MULTICHANNEL);
++            Thread.sleep(500);
++            connection.eventLoop().execute(() -> {
++                for (int id = 0; id < BACKLOG; id++) {
++                    connection.write(packet(id), id % 2 == 0 ? connection.voidPromise() : connection.newPromise());
++                }
++                connection.write(SynchronizationLayer.DRAIN_REQUEST_OBJECT);
++                connection.writeAndFlush(packet(BACKLOG));
++            });
++
++            List<Integer> received = receivedBeforeMarker.get(10, TimeUnit.SECONDS);
++            Assertions.assertEquals(BACKLOG, received.size());
++            Assertions.assertEquals(BACKLOG, new HashSet<>(received).size());
++            client.close().sync();
++            server.close().sync();
++        } finally {
++            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
++        }
++    }
++
++    private static InetSocketAddress freeAddress() throws Exception {
++        InetAddress loopback = InetAddress.getByName("127.0.0.1");
++        try (DatagramSocket socket = new DatagramSocket(0, loopback)) {
++            return new InetSocketAddress(loopback, socket.getLocalPort());
++        }
++    }
++
++    private static void addCodec(Channel ch) {
++        RakNetConnectionUtil.initChannel(ch);
++        RakNetSimpleMultiChannelCodec codec = new RakNetSimpleMultiChannelCodec(Constants.RAKNET_GAME_PACKET_ID);
++        codec.addHandler((buf, suppressWarning) -> 2 + buf.getInt(buf.readerIndex()) % 5);
++        ch.pipeline().addAfter(MultiChannelingStreamingCompression.NAME, RakNetSimpleMultiChannelCodec.NAME, codec);
++    }
++
++    private static ByteBuf packet(int id) {
++        int size = id % 10 == 0 ? LARGE_PACKET_BYTES : Integer.BYTES;
++        return Unpooled.buffer(size).writeInt(id).writeZero(size - Integer.BYTES);
++    }
++}
+diff --git a/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityChannelEventListener.java b/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityChannelEventListener.java
+index 907f7c0..240bc90 100644
+--- a/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityChannelEventListener.java
++++ b/velocity/src/main/java/com/ishland/raknetify/velocity/connection/RakNetVelocityChannelEventListener.java
+@@ -28,6 +28,7 @@ import com.ishland.raknetify.common.connection.SynchronizationLayer;
+ import com.ishland.raknetify.velocity.RaknetifyVelocityPlugin;
+ import com.velocitypowered.proxy.VelocityServer;
+ import com.velocitypowered.proxy.connection.MinecraftConnection;
++import com.velocitypowered.proxy.connection.registry.DimensionInfo;
+ import com.velocitypowered.proxy.crypto.EncryptionUtils;
+ import com.velocitypowered.proxy.network.Connections;
+ import com.velocitypowered.proxy.protocol.VelocityConnectionEvent;
+@@ -44,12 +45,31 @@ import io.netty.channel.ChannelPromise;
+ 
+ import javax.crypto.SecretKey;
+ import javax.crypto.spec.SecretKeySpec;
++import java.lang.reflect.Field;
++import java.util.Objects;
++
++import static com.ishland.raknetify.common.util.ReflectionUtil.accessible;
+ 
+ public class RakNetVelocityChannelEventListener extends ChannelDuplexHandler {
+ 
+     public static final String NAME = "raknetify-velocity-event-listener";
+ 
++    private static final Field FIELD_RESPAWN_DIMENSION_INFO;
++
++    static {
++        try {
++            FIELD_RESPAWN_DIMENSION_INFO = accessible(RespawnPacket.class.getDeclaredField("dimensionInfo"));
++        } catch (NoSuchFieldException e) {
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++
+     private SecretKey encryptionKey = null;
++    private String clientLevel = null;
++
++    private static String levelName(DimensionInfo info) {
++        return info == null ? null : info.getLevelName();
++    }
+ 
+     @Override
+     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+@@ -60,7 +80,15 @@ public class RakNetVelocityChannelEventListener extends ChannelDuplexHandler {
+                 promise.setSuccess(); // swallow SetCompression packet
+                 return;
+             }
+-        } else if (msg instanceof RespawnPacket || msg instanceof JoinGamePacket || msg instanceof StartUpdatePacket || msg instanceof FinishedUpdatePacket) {
++        } else if (msg instanceof RespawnPacket packet) {
++            final String nextLevel = levelName((DimensionInfo) FIELD_RESPAWN_DIMENSION_INFO.get(packet));
++            final boolean clientKeepsLevel = Objects.equals(nextLevel, this.clientLevel);
++            this.clientLevel = nextLevel;
++            ctx.write(clientKeepsLevel ? SynchronizationLayer.DRAIN_REQUEST_OBJECT : SynchronizationLayer.SYNC_REQUEST_OBJECT);
++            super.write(ctx, msg, promise);
++            return;
++        } else if (msg instanceof JoinGamePacket || msg instanceof StartUpdatePacket || msg instanceof FinishedUpdatePacket) {
++            if (msg instanceof JoinGamePacket packet) this.clientLevel = levelName(packet.getDimensionInfo());
+             ctx.write(SynchronizationLayer.SYNC_REQUEST_OBJECT); // sync
+             super.write(ctx, msg, promise);
+             return;

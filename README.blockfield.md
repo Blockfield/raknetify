@@ -33,6 +33,11 @@ Patched build of [Raknetify](https://github.com/RelativityMC/raknetify)
   RakNet `UnconnectedPing` (`0x01`/`0x02`) probes on Velocity listeners with
   `UnconnectedPong` (`0x1c`) after validating RakNet magic, so pre-launch
   reachability probes (Blockfield-Launcher TCP fallback) see live RakNet ports.
+- Respawn patch: `patches/0006-keep-packets-on-same-level-respawn.patch` — a
+  respawn into the level the client already has waits for unacknowledged
+  packets instead of dropping them. The client keeps its entities on such a
+  respawn, so a dropped `RemoveEntities` left them in the world forever. Level
+  changes still drop the old backlog.
 - Applied by CI at build time; the checked-in source tree is pristine
   upstream. CI builds `:common:build :fabric:build :velocity:build`
   (bungee skipped: dead snapshot host, jar unshipped).
